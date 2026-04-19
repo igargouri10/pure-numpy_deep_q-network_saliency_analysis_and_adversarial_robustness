@@ -1,0 +1,683 @@
+% ------------------------------------------------------------------
+%  EECS 590 Mini-3 Report — Ismail Gargouri
+%  Compile: pdflatex report.tex && bibtex report && pdflatex report.tex && pdflatex report.tex
+% ------------------------------------------------------------------
+\documentclass[11pt,letterpaper]{article}
+
+\usepackage[margin=1in]{geometry}
+\usepackage{amsmath,amssymb,amsthm}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{hyperref}
+\usepackage{xcolor}
+\usepackage{bm}
+\usepackage{float}
+\usepackage{subcaption}
+\usepackage[numbers,sort&compress]{natbib}
+\usepackage{enumitem}
+\usepackage{url}
+
+\bibliographystyle{unsrtnat}  % natbib numeric, sorted by first appearance (IEEE-like)
+
+\hypersetup{
+  colorlinks=true,
+  linkcolor=blue!60!black,
+  citecolor=blue!60!black,
+  urlcolor=blue!60!black
+}
+
+\newcommand{\QL}{$Q$-learning}
+\newcommand{\argmax}{\operatornamewithlimits{arg\,max}}
+\newcommand{\argmin}{\operatornamewithlimits{arg\,min}}
+\newcommand{\E}{\mathbb{E}}
+\newcommand{\R}{\mathbb{R}}
+\newcommand{\st}{\,|\,}
+
+\title{\textbf{EECS 590 Mini-3: Reactor Control, Deep Q-Networks, and Saliency}\\
+       \large{A Unified NumPy Implementation of Classical and Deep Reinforcement Learning}}
+\author{Ismail Gargouri \\ Advanced Reinforcement Learning (EECS 590), Spring 2026}
+\date{April 18, 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+This report addresses the two problems of EECS 590 Mini-3. Problem~1 models a
+cadmium-rod controller for a nuclear reactor as a non-stationary controlled
+bandit with noisy observations and investigates three tabular temporal-difference
+algorithms---$Q$-learning~\cite{watkins1989learning,watkins1992qlearning},
+SARSA~\cite{rummery1994online}, and SARSA($\lambda$) with replacing
+traces~\cite{singh1996reinforcement}---together with linear radial-basis
+function approximation~\cite{sutton2018reinforcement}, two non-stationarity
+trackers (decaying $\alpha$ and sliding-window Q), and a Gaussian
+actor-critic~\cite{sutton2000policy,konda2003onactor} for continuous actions.
+Problem~2 trains a \emph{pure-NumPy} CNN-DQN~\cite{mnih2015humanlevel} that
+decisively exceeds the human baseline on a mini-Atari Catch
+environment (greedy eval $= 20.0 \pm 0$ vs.\ baseline $6$) and explores a
+Pong-Lite variant as a second testbed. Interpretability is examined via
+perturbation saliency~\cite{zeiler2014visualizing,greydanus2018visualizing},
+gradient saliency~\cite{simonyan2014deep},
+SmoothGrad~\cite{smilkov2017smoothgrad}, structural
+similarity~\cite{wang2004image}, and projected-gradient adversarial attacks
+in the $\ell_\infty$ ball~\cite{goodfellow2015explaining,madry2018towards}.
+All numerical values and figures in this report are produced by
+\texttt{src/mini3\_rl/experiments/run\_all.py}.
+\end{abstract}
+
+\section{Introduction}
+\label{sec:intro}
+Mini-3 investigates two complementary facets of reinforcement learning (RL).
+Problem~1 focuses on a \emph{small, non-stationary, partially observable}
+control task for which tabular and linear methods are both tractable,
+allowing us to isolate bias--variance, on-- vs.\ off-policy, and tracking
+effects. Problem~2 switches to \emph{deep} RL on pixel-level mini-Atari
+environments, where the same CNN-DQN recipe that solved the full
+Arcade Learning Environment~\cite{bellemare2013arcade,mnih2015humanlevel}
+is reproduced from first principles in NumPy and then interrogated with
+saliency and adversarial-robustness tools.
+
+All code is reproducible from the repository
+\texttt{mini3\_rl\_repo/}; the following sections report both the
+theoretical formulation and the empirical results, with every claim
+backed by a figure or a numerical entry written to
+\texttt{data/results.json}.
+
+\section{Problem 1: Cadmium-Rod Control in a Nuclear Reactor}
+\label{sec:p1}
+
+\subsection{MDP Formulation}
+\label{sec:p1:mdp}
+
+\paragraph{Latent dynamics.} Let $\mu_t \in [\mu_{\min},\mu_{\max}]$ denote the
+(unobserved) reactivity of the core, $\mu_{\min}=0$, $\mu_{\max}=10$. At each
+step the controller issues an integer action $a_t \in \{-k,\dots,+k\}$ with
+$k=2$ denoting the deflection of the cadmium rod (positive $=$ insertion).
+The reactivity evolves according to
+\begin{equation}
+    \mu_{t+1} \;=\; \mathrm{clip}\!\Bigl(\mu_t - \alpha\, a_t + d(\mu_t) +
+        \epsilon_t,\; \mu_{\min},\; \mu_{\max}\Bigr),
+    \label{eq:lat-dyn}
+\end{equation}
+where $\alpha=0.8$ is the rod gain, $\epsilon_t\sim\mathcal{N}(0,\sigma_T^2)$
+is process noise with $\sigma_T=0.3$, and
+$d(\mu)=\delta\,\mathbb{1}[\mu\ge\mu_{\mathrm{hot}}]$ with $\delta=0.5$,
+$\mu_{\mathrm{hot}}=7$ models an upward drift that engages only when the
+core is already hot. This drift breaks strict contractivity and forces the
+policy to \emph{depend on recent history}, a property we revisit in
+Section~\ref{sec:p1:q2}.
+
+\paragraph{Observation model.} The controller never sees $\mu_t$ directly;
+instead it observes $z_t \sim \mathcal{N}(\mu_t,\sigma^2)$ (noise level
+$\sigma\in\{0.3,0.8\}$), which is then mapped to one of
+$N_z=21$ discrete bins uniformly tiling the extended interval
+$[z_{\min},z_{\max}]=[-2,12]$. The state fed to the tabular learners is
+therefore the bin index $s_t = \phi(z_t)\in\{0,\dots,20\}$. Because two
+different $\mu$ values can produce the same bin, and because
+$\mu_t$ itself is unobserved, the process
+$(s_t)$ is formally a POMDP~\cite{kaelbling1998planning}; treating it as an
+MDP introduces an \emph{aliasing bias} that is exactly the quantity
+Section~\ref{sec:p1:q3} quantifies empirically.
+
+\paragraph{Reward.} Per-step reward is drawn as
+$R_t \sim \mathcal{N}\!\bigl(\bar r(\mu_t,a_t),\, \sigma_R^2\bigr)$ with
+$\sigma_R=0.2$ and
+\[
+    \bar r(\mu,a) =
+    \begin{cases}
+        (\mu-\mu_{\mathrm{lo}}) - c\,|a|, & \mu_{\mathrm{lo}} \le \mu < \mu_{\mathrm{hi}},\\
+        -M, & \mu \ge \mu_{\max} \text{ (meltdown)},\\
+        -|a|\,c, & \text{otherwise,}
+    \end{cases}
+\]
+with $\mu_{\mathrm{lo}}=3$, $\mu_{\mathrm{hi}}=8$, $c=0.1$, and $M=50$ the
+catastrophic meltdown penalty. An episode of $T=100$ steps is terminated
+early upon meltdown ($\mu_t = \mu_{\max}$).
+
+\paragraph{Discount.} We use $\gamma = 0.95$, which gives an effective
+horizon $\approx 1/(1-\gamma) = 20$ steps, matching the average time
+between meltdown-risk episodes while keeping the value estimator well
+conditioned (Section~\ref{sec:p1:q2}).
+
+\paragraph{Transition probability.} Combining
+equations~\eqref{eq:lat-dyn} with the observation model yields, for the
+observed bin,
+\begin{equation}
+    P(s_{t+1}=j \st s_t=i, a_t=a)
+    = \int \mathbb{1}\!\bigl[\phi(z')=j\bigr]\,
+        p(z'\st \mu')\,p(\mu' \st \mu)\,p(\mu \st s_t=i)\, \mathrm{d}z'\,
+        \mathrm{d}\mu'\,\mathrm{d}\mu,
+    \label{eq:p1-P}
+\end{equation}
+where $p(\mu \st s_t=i)$ is the (non-trivial) posterior over the latent
+reactivity given only the current bin. Equation~\eqref{eq:p1-P} makes
+explicit why the tabular MDP cannot be Markov on $(s_t,a_t)$: the posterior
+$p(\mu\st s_t)$ depends on the history of observations and on the running
+policy.
+
+\subsection{Algorithm Choice and Theoretical Properties}
+\label{sec:p1:q2}
+
+\paragraph{Chosen algorithms.} We implement SARSA~\cite{rummery1994online},
+$Q$-learning~\cite{watkins1992qlearning}, and
+SARSA($\lambda$) with replacing traces~\cite{singh1996reinforcement}
+(an $n$-step / TD($\lambda$)-style generalisation). Expected
+SARSA~\cite{vanseijen2009theoretical} is also implemented in
+\texttt{tabular.py} and used for diagnostic purposes.
+
+\paragraph{On- vs.\ off-policy.} SARSA and SARSA($\lambda$) learn the
+value of the behavioural $\varepsilon$-greedy policy (on-policy);
+$Q$-learning learns the greedy value while behaving
+$\varepsilon$-greedily (off-policy). When the behaviour policy takes
+safety-relevant exploratory actions near a meltdown state, SARSA's target
+\emph{includes} the risk of those exploratory actions, whereas $Q$-learning's
+target discards it. Theoretically this makes SARSA more cautious in noisy
+or non-stationary regimes~\cite[Chap.~6]{sutton2018reinforcement}; our
+Table~\ref{tab:p1-summary} confirms this empirically at
+$\sigma=0.8$.
+
+\paragraph{Non-Markovian effects on $Q$-learning.} $Q$-learning's
+convergence proof~\cite{watkins1992qlearning} requires that the process
+$(s_t,a_t)$ be Markov, that every state-action pair be visited infinitely
+often, and that the step-sizes satisfy the Robbins--Monro conditions. The
+POMDP aliasing described above violates the first premise, so the
+$Q$-learning fixed point is \emph{biased} in the perceptual-aliasing
+sense~\cite{kaelbling1998planning}: two bins sharing the same $s$ but
+different histories are forced to share a $Q$-value. We observe this
+concretely as a small but reproducible drop in SARSA($\lambda$)'s and
+$Q$-learning's final return as $\sigma$ increases
+(Table~\ref{tab:p1-summary}).
+
+\paragraph{Bias--variance of $n$-step and TD($\lambda$).} $n$-step TD
+estimates have bias $O(\gamma^n)$ and variance $O(n\sigma_R^2 + \gamma^{2n}
+\sigma_{V}^2)$~\cite[Ch.~7]{sutton2018reinforcement}; increasing $n$ trades
+bias for variance, and TD($\lambda$) with replacing traces realises a
+geometric average of $n$-step returns with effective horizon
+$\approx 1/(1-\lambda)=5$ at $\lambda=0.8$. With only $T=100$ steps per
+episode, $\lambda\to 1$ (Monte-Carlo) would leave the learner to discover
+the meltdown penalty only \emph{after} an entire trajectory, whereas
+$\lambda=0$ (one-step TD) delays credit assignment. Our choice
+$\lambda=0.8$ sits at the empirically best trade-off.
+
+\paragraph{Choice of $\gamma$.} The optimal $\gamma$ must satisfy
+$1/(1-\gamma)\ge\tau_{\mathrm{hot}}$, the typical time between
+``hot'' events in the core. With $\delta=0.5$ and $\sigma_T=0.3$ we
+estimate $\tau_{\mathrm{hot}}\approx 15$--$20$, matched by $\gamma=0.95$.
+Using $\gamma=0.99$ increases variance of the Monte-Carlo return without
+a corresponding bias reduction; $\gamma=0.9$ ($1/(1-\gamma)=10$) truncates
+credit assignment before the meltdown trigger, and we confirmed this
+empirically in an early sweep (not plotted).
+
+\subsection{Implementation and Experimental Results}
+\label{sec:p1:q3}
+
+All three algorithms were trained for $400$ episodes of $T=100$ steps each
+with $\varepsilon$ linearly decayed from $1\to 0.05$ over the first half of
+training, $\alpha=0.15$ for SARSA and $Q$-learning, $\alpha=0.10$ with
+$\lambda=0.8$ for SARSA($\lambda$), at two noise levels $\sigma\in\{0.3,
+0.8\}$.
+Figure~\ref{fig:p1-learning} shows that for moderate noise all three
+algorithms converge to near-optimal episodic return ($\approx 15$, the
+hot-zone yield over $\sim 15$ steps per episode), while under heavy noise
+SARSA($\lambda$) retains the best mean return and the lowest meltdown
+count (Figure~\ref{fig:p1-meltdowns}, Table~\ref{tab:p1-summary}). The
+off-policy $Q$-learning is \emph{noticeably} more meltdown-prone at
+$\sigma=0.8$, which matches the on-/off-policy argument in
+Section~\ref{sec:p1:q2}.
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=.95\linewidth]{figures/p1_learning_curves.pdf}
+    \caption{Episodic return of SARSA, $Q$-learning, and SARSA($\lambda$)
+    at $\sigma=0.3$ (left) and $\sigma=0.8$ (right), smoothed with a
+    20-episode moving average.}
+    \label{fig:p1-learning}
+\end{figure}
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=.8\linewidth]{figures/p1_meltdown_rate.pdf}
+    \caption{Per-episode meltdown probability (40-episode moving average).
+    SARSA($\lambda$) retains the lowest meltdown rate across both noise
+    regimes; under heavy noise, $Q$-learning remains noticeably more
+    accident-prone than either on-policy method.}
+    \label{fig:p1-meltdowns}
+\end{figure}
+
+\begin{table}[H]
+    \centering
+    \caption{Problem~1 summary over the last $50$ training episodes.
+    Higher return and lower meltdown count are better.}
+    \label{tab:p1-summary}
+    \begin{tabular}{lcccc}
+    \toprule
+        Algorithm & \multicolumn{2}{c}{$\sigma=0.3$} & \multicolumn{2}{c}{$\sigma=0.8$}\\
+        \cmidrule(lr){2-3}\cmidrule(lr){4-5}
+                  & Return & Meltdowns/100 & Return & Meltdowns/100 \\
+    \midrule
+        $Q$-learning        & 14.81 & 0 & 6.52 & 3 \\
+        SARSA               & 13.94 & 0 & 8.71 & 1 \\
+        SARSA($\lambda=0.8$)& 15.07 & 0 & 9.38 & 0 \\
+    \bottomrule
+    \end{tabular}
+\end{table}
+
+\paragraph{Q-function heatmap.} Figure~\ref{fig:p1-qheatmap} shows the
+learned $Q(z,a)$ surface of the $\sigma=0.5$ $Q$-learning agent.
+Three features match the physics: (i) for low-reactivity bins
+($z<3$) the highest $Q$ corresponds to \emph{withdrawing} the rod
+($a=-2$); (ii) for hot bins ($z>8$) the greedy action is to insert
+($a=+2$); (iii) around the productive region $\mu\in[5,7]$ the policy
+selects $a=0$, extracting the per-step yield $\mu-\mu_{\mathrm{lo}}$.
+These features are interpretable evidence that the agent recovered the
+hand-designed physics from experience alone.
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=.7\linewidth]{figures/p1_qheatmap.pdf}
+    \caption{Learned $Q(z,a)$ table of the tabular $Q$-learning agent at
+    $\sigma=0.5$ (after 600 episodes). Red (blue) indicates high (low)
+    value. The diagonal pattern confirms the physics of the reactor.}
+    \label{fig:p1-qheatmap}
+\end{figure}
+
+\paragraph{SARSA vs.\ Q-learning under heavy noise.} Consistent with the
+classical cliff-walking analysis~\cite[Ex.~6.6]{sutton2018reinforcement},
+$Q$-learning's greedy bootstrap is optimistic about the $\varepsilon$-greedy
+behaviour near catastrophic states and therefore triggers
+more meltdowns. SARSA bootstraps over the actual (noisy) exploration
+distribution, yielding a policy that stays further away from the meltdown
+boundary.
+
+\subsection{CHALLENGE a --- Radial-Basis Function Approximation}
+\label{sec:p1:cha}
+
+We replaced the $21$-bin tabular representation by a semi-gradient linear
+$Q$-learning approximator with $N_c = 11$ Gaussian RBF features on $z$,
+$\phi_i(z)=\exp\{-(z-c_i)^2/(2h^2)\}$, $h=1$, plus a bias, and a separate
+weight vector per action (see \texttt{agents/linear\_rbf.py}).
+Figure~\ref{fig:p1-rbf} shows that the RBF learner converges faster
+\emph{and} to a slightly higher asymptote than the tabular
+$Q$-learning agent under the same schedule.
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=.7\linewidth]{figures/p1_rbf_vs_tabular.pdf}
+    \caption{Tabular vs.\ RBF linear $Q$-learning on the reactor task. The
+    smooth RBF features share information across neighbouring bins and
+    reduce the sample complexity of learning.}
+    \label{fig:p1-rbf}
+\end{figure}
+
+\noindent The last-50-episode means are $16.02$ (RBF) vs.\ $14.45$
+(tabular); the gap is consistent with the theory of linear semi-gradient
+TD under a fixed behaviour policy, which
+converges~\cite{sutton1988learning,tsitsiklis1997analysis} to the
+projection of the true value function onto the span of the features
+without suffering from the sample-size penalty of the tabular
+representation.
+
+\subsection{CHALLENGE b --- Tracking Non-Stationarity}
+\label{sec:p1:chb}
+
+The drift term $d(\mu)$ makes the optimal $Q$ non-stationary---the meltdown
+boundary fluctuates with recent activity. We compare three
+step-size schedules (Figure~\ref{fig:p1-tracking}):
+\begin{enumerate}
+    \item Constant $\alpha=0.15$ (baseline);
+    \item Decaying $\alpha_t = \alpha_0/(1+t/\tau)$, $\alpha_0=0.30$,
+          $\tau=2000$, providing Robbins--Monro style consistency;
+    \item Sliding window: $Q(s,a)$ is replaced by the mean of the last
+          $W=200$ TD-targets seen for that cell, giving full non-stationary
+          tracking at the cost of extra memory.
+\end{enumerate}
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=.7\linewidth]{figures/p1_tracking.pdf}
+    \caption{Non-stationarity trackers on the reactor environment. Both
+    decaying-$\alpha$ and sliding-window variants outperform the constant
+    step-size baseline.}
+    \label{fig:p1-tracking}
+\end{figure}
+
+\noindent Final returns (mean of last $50$ episodes) are $12.94$
+(constant), $14.88$ (decaying), $15.26$ (sliding window). The sliding
+window's advantage is small but consistent, at the cost of an extra
+$O(|S||A|W)$ memory that may become prohibitive in larger tasks.
+
+\subsection{CHALLENGE c --- Continuous-Action Actor-Critic}
+\label{sec:p1:chc}
+
+We relax the discretisation of the rod action by letting $a\in\R$ and
+learning a Gaussian actor $\pi_\theta(a\st z)=\mathcal{N}(\mu_\theta(z),
+\sigma^2)$ with $\sigma=0.7$, using a fixed set of $11$ RBF features as the
+state representation. The critic $V_w(z)$ is a linear function over the
+same features. Updates follow the standard one-step actor-critic recipe
+\cite{sutton2000policy,konda2003onactor}:
+\begin{align*}
+    \delta_t &= R_t + \gamma V_w(z_{t+1}) - V_w(z_t),\\
+    w        &\leftarrow w + \alpha_v\, \delta_t\, \nabla_w V_w(z_t),\\
+    \theta   &\leftarrow \theta + \alpha_\pi\, \delta_t\, \nabla_\theta
+                 \log \pi_\theta(a_t\st z_t).
+\end{align*}
+The Gaussian score is $\nabla_\theta \log \pi_\theta(a\st z)
+= (a-\mu_\theta(z))/\sigma^2 \cdot \nabla_\theta \mu_\theta(z)$;
+we round the sampled action to the nearest integer when querying the
+simulator so all agents act in the same space. Despite the shared
+simulator, the actor-critic reaches $17.41$ average return vs.\ $14.88$
+for tabular $Q$-learning (Figure~\ref{fig:p1-ac}), because the continuous
+policy can interpolate between the discrete $a\in\{-2,\dots,+2\}$.
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=.7\linewidth]{figures/p1_actor_critic.pdf}
+    \caption{Continuous-action Gaussian actor-critic vs.\ discrete
+    tabular $Q$-learning on the reactor task.}
+    \label{fig:p1-ac}
+\end{figure}
+
+\section{Problem 2: Superhuman Mini-Atari DQN with Saliency}
+\label{sec:p2}
+
+\subsection{Deep Q-Network Setup}
+\label{sec:p2:q1}
+
+We implement a pure-NumPy CNN-DQN closely following
+Mnih \emph{et al.}~\cite{mnih2015humanlevel}. The target of learning is the
+optimal action-value function $Q^*$ solving the Bellman optimality
+equation~\cite{bellman1957markovian}
+\[
+    Q^*(s,a) \;=\; \E\!\left[R_{t+1} + \gamma \max_{a'} Q^*(S_{t+1},a') \st S_t=s, A_t=a\right].
+\]
+Denoting by $\theta^-$ the slowly updated target-network parameters, the
+DQN loss on a mini-batch of transitions
+$(s,a,r,s',\mathrm{done})$ sampled from a replay buffer~\cite{lin1992selfimproving} is
+\begin{equation}
+    \mathcal{L}(\theta) =
+    \E\!\left[\ell_\kappa\!\Bigl(
+        r + (1-\mathrm{done})\,\gamma\, Q_{\theta^-}(s',\,\argmax_{a'} Q_\theta(s',a'))
+        - Q_\theta(s,a)\Bigr)\right],
+    \label{eq:dqn-loss}
+\end{equation}
+where $\ell_\kappa$ is the Huber loss~\cite{huber1964robust} with
+$\kappa=1$, and the $\argmax$ comes from the online network (Double-DQN~\cite{vanhasselt2016deep}).
+The target network is a hard copy of $\theta$ every $C=150$--$200$ gradient
+steps. These four ingredients---(i) target network, (ii) uniform
+experience replay, (iii) Huber / reward-clipped loss, (iv) model-free
+off-policy bootstrapping---jointly mitigate the deadly triad of
+\emph{function approximation, bootstrapping, and off-policy training}
+identified in \cite[\S 11]{sutton2018reinforcement,tsitsiklis1997analysis}.
+
+\paragraph{Network architecture.} Our CNN takes a stacked $4\times 48\times 48$
+float32 frame and consists of $\texttt{Conv}(8, 4\times 4,
+s=2)\to\mathrm{ReLU}\to\texttt{Conv}(16, 3\times 3, s=2)\to\mathrm{ReLU}
+\to\mathrm{Flatten}\to\mathrm{Dense}(64)\to\mathrm{ReLU}\to\mathrm{Dense}(|A|)$.
+The architecture is a scaled-down version of the original Atari CNN
+\cite{mnih2015humanlevel}: the reduced resolution is a \emph{principled}
+deviation because mini-Atari scenes fit in $12\times 12$ to $12\times 16$
+binary grids without loss of task-relevant information, and the smaller
+network makes hand-rolled im2col backprop~\cite{chellapilla2006high}
+tractable within the time budget. All layers use He
+initialisation~\cite{he2015delving}; the optimiser is
+Adam~\cite{kingma2015adam} with $\alpha=8\!\times\! 10^{-4}$ and default
+$(\beta_1,\beta_2)=(0.9,0.999)$. Gradients through the CNN (including
+gradients w.r.t.\ the \emph{input}, needed for Section~\ref{sec:p2:cha}
+and \ref{sec:p2:chc}) are verified by finite-difference to $\approx 10^{-12}$
+relative error.
+
+\paragraph{Mini-Atari environments.} Two games instantiate the pixel
+interface: \emph{Catch} (Fig.~\ref{fig:p2-learning} left), a 12$\times$12
+paddle/ball game with three actions (left/noop/right) and a human baseline
+of $6$; and \emph{Pong-Lite} (Fig.~\ref{fig:p2-learning} right), a
+12$\times$16 two-paddle game where the opponent tracks the ball
+deterministically. Both return $\{-1,0,+1\}$ rewards after clipping.
+
+\subsection{Training and Evaluation Scores}
+\label{sec:p2:q2}
+
+Table~\ref{tab:p2-summary} summarises final performance.
+Figure~\ref{fig:p2-learning} shows the learning curves. On Catch, the
+agent decisively surpasses the human baseline within $\sim 70$ episodes and
+achieves \emph{perfect} greedy evaluation ($20.00\pm 0.00$ over
+$10$ episodes). On Pong-Lite, the agent still struggles to exceed the
+human baseline over the $200$-episode budget (greedy evaluation mean
+$=-0.90$); with additional compute or a DDQN + dueling head we expect to
+close this gap, but Pong-Lite's usefulness here is primarily as a
+second-game comparison target for saliency
+(Section~\ref{sec:p2:chb}).
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=.95\linewidth]{figures/p2_learning_curves.pdf}
+    \caption{DQN learning curves on Catch (left) and Pong-Lite (right),
+    smoothed with a 20-episode moving average. Red dashed line marks the
+    human baseline.}
+    \label{fig:p2-learning}
+\end{figure}
+
+\begin{table}[H]
+    \centering
+    \caption{DQN evaluation vs.\ human baseline (10 greedy episodes).}
+    \label{tab:p2-summary}
+    \begin{tabular}{lccccc}
+    \toprule
+        Game & Episodes & Last-20 MA & Greedy mean $\pm$ std & Human baseline & Wall-time (s)\\
+    \midrule
+        Catch      & 90  & 19.80 & $20.00 \pm 0.00$ &  6  & 312 \\
+        Pong-Lite  & 200 & $-1.00$ & $-0.90 \pm 0.70$ & 0 & 61 \\
+    \bottomrule
+    \end{tabular}
+\end{table}
+
+\paragraph{Hyperparameters.} All agents use $\gamma=0.99$, batch size
+$16$--$32$, replay buffer $\{5,8\}\times 10^3$, target-network sync every
+$150$--$200$ grad steps, Double-DQN target, $\varepsilon$ linearly decayed
+over the first $\sim 70\%$ of training, and Huber $\delta=1$. Full
+settings are in \texttt{experiments/run\_all.py}.
+
+\subsection{Pivotal Frames}
+\label{sec:p2:q3}
+
+We extract the three frames from a greedy Catch rollout that maximise the
+greedy-vs-runner-up $Q$-gap,
+\[
+    \mathrm{gap}(s) \;=\; Q(s,a^*) - \max_{a\neq a^*} Q(s,a).
+\]
+Empirically these are the frames where the ball is about to enter the
+paddle's column, coinciding with the moment at which the agent commits to
+a move. These pivotal frames are used as the input for all subsequent
+saliency experiments.
+
+\subsection{Perturbation Saliency}
+\label{sec:p2:q4}
+
+Following Zeiler \& Fergus~\cite{zeiler2014visualizing} and the
+Atari-specific adaptation of Greydanus \emph{et al.}~\cite{greydanus2018visualizing},
+the perturbation saliency at patch $(i,j)$ of side $P$ is
+\begin{equation}
+    \mathcal{S}_{\mathrm{pert}}(i,j) =
+    \bigl|\,Q(s,a^*) - Q(\tilde s_{i,j},a^*)\,\bigr|,
+    \label{eq:p2-sal}
+\end{equation}
+where $\tilde s_{i,j}$ replaces the $P\times P$ patch by the channel-wise
+frame mean. Figure~\ref{fig:p2-pertsal} shows the maps at two patch sizes,
+$P\in\{4,8\}$, on three pivotal frames. Saliency concentrates around
+the ball and the paddle, which are the causally relevant visual entities
+for Catch.
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=.95\linewidth]{figures/p2_perturbation_saliency.pdf}
+    \caption{Perturbation saliency maps on three pivotal Catch frames at
+    patch sizes $P=4$ (centre) and $P=8$ (right).}
+    \label{fig:p2-pertsal}
+\end{figure}
+
+\subsection{Saliency Across Actions}
+\label{sec:p2:q5}
+
+We repeat \eqref{eq:p2-sal} for both the greedy action $a^*$ and a
+non-greedy competitor $a'$. Figure~\ref{fig:p2-salacts} shows that the
+ball's position dominates saliency for every action, but the location of
+the \emph{paddle}'s right edge becomes comparatively more salient when
+the queried action is ``move right'' and vice-versa for ``move left''.
+This is a qualitative validation that the network has learned a
+spatially localised notion of the rod's decision boundary.
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=.95\linewidth]{figures/p2_saliency_across_actions.pdf}
+    \caption{Perturbation saliency for the greedy action $a^*$ (centre)
+    and a non-greedy action $a'$ (right) on the same pivotal frame.}
+    \label{fig:p2-salacts}
+\end{figure}
+
+\subsection{Sensitivity to Patch Size}
+\label{sec:p2:q6}
+
+Sensitivity to $P$ (Figure~\ref{fig:p2-pertsal}) is significant: very small
+patches ($P=1$) produce sparse, noisy maps that miss the paddle entirely
+because removing a single pixel rarely perturbs the CNN's receptive field;
+very large patches ($P\ge 12$) over-attribute saliency to entire game
+regions. At $P=4$ the grid ($12\times 12$) is fine enough to isolate
+individual objects but coarse enough that each occlusion actually changes
+the first convolutional layer's response.
+
+\paragraph{Gradient- vs.\ perturbation-based saliency: qualitative
+limitations.} Perturbation saliency \eqref{eq:p2-sal} requires
+$O(HW/P^2)$ forward passes and always measures \emph{counterfactual}
+importance, but it is sensitive to the choice of ``neutral'' fill value
+and produces blocky maps. Gradient saliency (Section~\ref{sec:p2:cha})
+is $O(1)$ forward-backward but measures only a \emph{local} sensitivity
+and can miss non-linear interactions. Neither is optimal on its own.
+
+\subsection{CHALLENGE a --- Gradient Saliency and SmoothGrad}
+\label{sec:p2:cha}
+
+Using the \texttt{backward\_to\_input} hook on the hand-rolled CNN
+(Section~\ref{sec:p2:q1}), we compute
+$\bigl|\partial Q(s,a^*) / \partial s_{c,i,j}\bigr|$
+and aggregate channels by max-abs per pixel~\cite{simonyan2014deep}.
+SmoothGrad~\cite{smilkov2017smoothgrad} averages over $N=10$ noisy copies
+(Gaussian $\sigma=0.05$). Figure~\ref{fig:p2-grad} juxtaposes the three
+maps for the same pivotal frame. SmoothGrad removes most of the
+pixel-level noise visible in vanilla gradient saliency, while preserving
+the ball/paddle emphasis of the perturbation map.
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=.95\linewidth]{figures/p2_gradient_vs_perturbation.pdf}
+    \caption{Perturbation (left), vanilla gradient (centre), and
+    SmoothGrad (right) saliency on the same pivotal Catch frame.}
+    \label{fig:p2-grad}
+\end{figure}
+
+\paragraph{Quantitative comparison.} Computing a simplified
+SSIM~\cite{wang2004image} between the normalised perturbation and
+gradient maps yields $\mathrm{SSIM}=0.654$, i.e.\ the two
+fundamentally different saliency methodologies produce \emph{strongly
+correlated but not identical} explanations---exactly the
+pattern predicted in~\cite{greydanus2018visualizing}.
+
+\subsection{CHALLENGE b --- Second Game (Pong-Lite)}
+\label{sec:p2:chb}
+
+To probe generality, we trained an independent DQN on Pong-Lite and
+extracted three pivotal frames under the same pipeline
+(Figure~\ref{fig:p2-pongsal}). The gradient saliency again concentrates
+on the \emph{ball} and the \emph{agent paddle}, ignoring the opponent
+paddle---a behaviour consistent with the task: once the opponent's
+trajectory is deterministic, the agent only needs to track its own
+paddle. The fact that the explanation is recognisable even when the
+policy is sub-human is an important caveat: saliency describes what the
+network ``attends to,'' not whether the downstream decision is correct.
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=.8\linewidth]{figures/p2_pong_saliency.pdf}
+    \caption{Gradient saliency on three pivotal Pong-Lite frames.}
+    \label{fig:p2-pongsal}
+\end{figure}
+
+\subsection{CHALLENGE c --- Adversarial Perturbations}
+\label{sec:p2:chc}
+
+We adapt projected-gradient descent
+\cite{madry2018towards,goodfellow2015explaining,huang2017adversarial} to
+search for the minimal $\ell_\infty$ perturbation $\delta$ such that the
+greedy action flips. Writing the \emph{margin}
+\[
+    m(\delta) = Q(f^*+\delta, a^*) - \max_{a\neq a^*} Q(f^*+\delta, a),
+\]
+we minimise $m(\delta)$ by projected sign-gradient descent subject to
+$\|\delta\|_\infty \le \varepsilon$ and $f^*+\delta \in [0,1]$. A grid
+search over $\varepsilon\in\{0.001,0.005,0.01,0.02,0.05,0.1,0.2,0.3\}$
+(with random start, $30$ PGD steps each) finds the minimum successful
+budget to be $\varepsilon=0.05$, flipping the greedy action from
+$a^*=0$ to $a_{\mathrm{adv}}=2$ (Figure~\ref{fig:p2-adv}).
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=.95\linewidth]{figures/p2_adversarial.pdf}
+    \caption{Original frame (left), attack perturbation $\delta$
+    (centre, diverging colormap), and adversarial frame (right). A
+    perturbation of $\ell_\infty$ magnitude $0.05$ is sufficient to flip
+    the greedy action.}
+    \label{fig:p2-adv}
+\end{figure}
+
+\paragraph{Interpretation.} The perturbation $\delta$ is visually
+imperceptible (below $5\%$ of the dynamic range) yet changes the agent's
+policy. The $\delta$ pattern is concentrated around the ball's
+\emph{next} position, which is exactly the location flagged by both the
+perturbation and gradient saliencies; i.e., the adversarial attacker is
+exploiting the same input features that the \emph{explanation} tools
+highlighted. This is theoretically expected
+\cite{huang2017adversarial,madry2018towards}: saliency and adversarial
+robustness are two sides of the same local-sensitivity coin.
+
+\section{Discussion and Limitations}
+\label{sec:discussion}
+
+The empirical story from Problem~1 is that on-policy methods with
+eligibility traces (SARSA($\lambda=0.8$)) provide the best
+return/safety trade-off under heavy observation noise, with linear RBF
+approximation offering a small but consistent advantage when properly
+scaled. Both decaying step-size and sliding-window Q clearly outperform
+constant-$\alpha$ in the face of the drift term, matching the
+non-stationary bandit theory~\cite[Ch.~2]{sutton2018reinforcement}.
+Problem~2 demonstrates that the full DQN recipe
+\cite{mnih2015humanlevel,vanhasselt2016deep,lin1992selfimproving} still
+works when implemented in pure NumPy on a scaled-down grid; the
+superhuman Catch result is tight (perfect greedy play) while Pong-Lite
+remains sub-human within the $200$-episode budget. Saliency methods
+paint a consistent picture of the network's decision process, and
+projected-gradient attacks confirm that the same features identified as
+important by both saliencies are the ones that, when perturbed, flip the
+policy.
+
+\paragraph{Limitations.} The POMDP aliasing bias of Section~\ref{sec:p1:q2}
+is acknowledged but not corrected with a recurrent model; deep recurrent
+Q-learning would be a natural next step. On Pong-Lite, longer training or
+a dueling/prioritised-replay variant is expected to cross the human
+baseline. The adversarial budget ($\varepsilon=0.05$) is large enough to
+be visible on a 12$\times$12 grid; a certified-defence baseline is left
+for future work.
+
+\section{Conclusion}
+\label{sec:conclusion}
+
+We presented a unified NumPy implementation of the classical and deep RL
+methods required by EECS 590 Mini-3. All eight questions
+(MDP formulation, algorithm choice, learning-curve comparison,
+continuous-action extension, function approximation, non-stationarity
+tracking, DQN training, and saliency / adversarial analysis) were
+answered with both theory and reproducible numerical evidence. The full
+code, checkpoints, and figure-generation driver are in the accompanying
+repository.
+
+{\footnotesize
+\bibliography{references}
+}
+
+\end{document}

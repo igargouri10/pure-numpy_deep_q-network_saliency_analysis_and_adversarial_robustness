@@ -1,0 +1,16 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+.pytest_cache/
+.ipynb_checkpoints/
+# LaTeX build artifacts — keep only .tex/.bib/.pdf
+docs/report/*.aux
+docs/report/*.bbl
+docs/report/*.blg
+docs/report/*.log
+docs/report/*.out
+docs/report/*.toc
+docs/report/*.synctex.gz
+# NB: data/checkpoints/*.pkl are ~1 MB each and are kept in-repo so that
+# saliency / adversarial experiments can be replayed without re-training.

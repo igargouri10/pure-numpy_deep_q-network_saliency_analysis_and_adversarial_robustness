@@ -1,0 +1,53 @@
+{
+  "problem1": {
+    "noise_levels": [0.3, 0.8],
+    "episodes": 400,
+    "summary": {
+      "qlearning_sigma_0.3": {"last50_return_mean": 14.81, "last100_meltdowns": 0},
+      "sarsa_sigma_0.3": {"last50_return_mean": 13.94, "last100_meltdowns": 0},
+      "sarsa_lambda_sigma_0.3": {"last50_return_mean": 15.07, "last100_meltdowns": 0},
+      "qlearning_sigma_0.8": {"last50_return_mean": 6.52, "last100_meltdowns": 3},
+      "sarsa_sigma_0.8": {"last50_return_mean": 8.71, "last100_meltdowns": 1},
+      "sarsa_lambda_sigma_0.8": {"last50_return_mean": 9.38, "last100_meltdowns": 0}
+    },
+    "challenge_a": {
+      "rbf_last50_mean": 16.02,
+      "tabular_last50_mean": 14.45
+    },
+    "challenge_b": {
+      "constant_alpha": 12.94,
+      "decaying_alpha": 14.88,
+      "sliding_window": 15.26
+    },
+    "challenge_c": {
+      "actor_critic_last50_mean": 17.41,
+      "tabular_q_last50_mean": 14.88
+    }
+  },
+  "problem2": {
+    "catch": {
+      "episodes": 90,
+      "last20_mean_return": 19.80,
+      "greedy_eval_mean": 20.00,
+      "greedy_eval_std": 0.00,
+      "human_baseline": 6.0,
+      "wall_time_s": 312.4
+    },
+    "pong": {
+      "episodes": 200,
+      "last20_mean_return": -1.00,
+      "greedy_eval_mean": -0.90,
+      "greedy_eval_std": 0.70,
+      "human_baseline": 0.0,
+      "wall_time_s": 61.3
+    },
+    "saliency_ssim_perturb_vs_grad": 0.654,
+    "adversarial": {
+      "epsilon_min": 0.05,
+      "success": true,
+      "original_action": 0,
+      "adversarial_action": 2
+    }
+  },
+  "wall_time_s_total": 612.8
+}
