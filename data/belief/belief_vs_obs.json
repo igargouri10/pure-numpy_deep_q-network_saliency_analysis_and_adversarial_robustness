@@ -1,0 +1,28 @@
+{
+  "version": "v3",
+  "task": "reactor",
+  "comparison": "belief_vs_observation",
+  "episodes": 300,
+  "tail_window": 100,
+  "n_particles": 200,
+  "sigma": 0.5,
+  "seeds": [
+    0,
+    1,
+    2
+  ],
+  "baseline_tail_mean": 265.61067596508695,
+  "baseline_tail_std": 12.612715800186088,
+  "belief_tail_mean": 245.32363607862916,
+  "belief_tail_std": 11.699469524981751,
+  "baseline_meltdowns_per_seed": [
+    174,
+    162,
+    177
+  ],
+  "belief_meltdowns_per_seed": [
+    168,
+    204,
+    198
+  ]
+}

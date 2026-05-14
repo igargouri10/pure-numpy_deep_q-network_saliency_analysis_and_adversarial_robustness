@@ -2,7 +2,11 @@
 
 from .base import MarkovProcess, MarkovRewardProcess, MarkovDecisionProcess
 from .dp import policy_iteration, value_iteration
-from .value import policy_evaluation_direct
+from .value import (
+    solve_value_matrix,
+    solve_value_iterative,
+    solve_value_eigendecomp,
+)
 
 __all__ = [
     "MarkovProcess",
@@ -10,5 +14,7 @@ __all__ = [
     "MarkovDecisionProcess",
     "policy_iteration",
     "value_iteration",
-    "policy_evaluation_direct",
+    "solve_value_matrix",
+    "solve_value_iterative",
+    "solve_value_eigendecomp",
 ]

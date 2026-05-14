@@ -664,6 +664,65 @@ baseline. The adversarial budget ($\varepsilon=0.05$) is large enough to
 be visible on a 12$\times$12 grid; a certified-defence baseline is left
 for future work.
 
+\section{V3: Bayesian Hyperparameter Optimization and a Particle-Filter Belief Tracker}
+\label{sec:v3}
+
+\subsection{Scope}
+The V3 prompt asks for whichever post-V2 class topic best fits the foundation environment. Mini-3's two problems are both single-protagonist---a partially observed reactor bandit (Problem~1) and a pixel-input Double-DQN on mini-Atari (Problem~2)---so the V3 prompt's recommendation of Bayesian HPO applies. Unlike Mini-1 and Mini-2, however, this is the first repository where the POMDP / Bayes-belief work the V2 brief flagged as ``ahead-of-schedule'' has a real consumer: the reactor literally emits $z_t \sim \mathcal{N}(\mu_t,\sigma^2)$ of a latent reactivity. I therefore made two V3 additions: a from-scratch GP Bayesian-optimization loop with Expected Improvement (\S\ref{sec:v3-bo}), and a particle-filter belief tracker for the reactor (\S\ref{sec:v3-pf}). Multi-agent / swarm work was deliberately skipped (V3 explicitly flags it as inappropriate for single-protagonist envs) and BO over the V2 Double DQN was skipped on compute grounds ($\sim 5$ minutes per Catch trial $\times$ 16 trials would have exceeded the V3 envelope). The full implemented-vs-skipped reasoning lives in \texttt{DECISIONS.md} at the repository root.
+
+\subsection{Bayesian HPO on tabular Q-learning over the reactor}
+\label{sec:v3-bo}
+
+Let $f(\theta)$ be the mean undiscounted return over the last $50$ episodes of a fresh tabular Q-learning agent trained for $200$ episodes on the reactor, as a function of $\theta = (\alpha,\,\epsilon_{\mathrm{end}},\,\epsilon_{\mathrm{decay}})$. We model $f$ with a zero-mean Gaussian process and the RBF kernel $k(\theta,\theta') = \sigma_f^2 \exp\!\big(\!-\tfrac{1}{2\ell^{2}}\,\|\theta-\theta'\|^{2}\big)$~\cite{rasmussen2006}; the next sample maximizes the Expected-Improvement acquisition~\cite{mockus1989,frazier2018,snoek2012} with $\xi=0.01$. The pipeline runs on the unit cube; the initial design is a Latin-Hypercube sample~\cite{mckay1979}; the EI argmax is found by random search of unit-cube candidates (no scipy). The implementation is shared in spirit with the Mini-1 and Mini-2 V3 BO modules but uses a \texttt{QLearningReactorObjective} that wraps the tabular agent on \texttt{ReactorEnv}.
+
+\paragraph{Result.}With $n_{\text{init}}{=}4$ and $n_{\text{iter}}{=}12$ (16 trials, single seed, $\sim$8\,s wall-clock total), EI improves on the LHS best by 34\%:
+\begin{center}\small
+\begin{tabular}{lcc}
+\toprule
+Phase & Best objective (mean tail return) & Trial \\
+\midrule
+LHS only          & $+212.92$ & 1 \\
+After EI          & $+285.57$ & 7 (i.e., EI step 3) \\
+\bottomrule
+\end{tabular}
+\end{center}
+The best configuration is $(\alpha = 0.118,\ \epsilon_{\mathrm{end}} = 0.051,\ \epsilon_{\mathrm{decay}} = 52)$. This is a clearer BO-vs-LHS separation than the Mini-1 and Mini-2 V3 runs achieved, presumably because the tabular Q-learning objective is much less seed-noisy than Mini-2's NumPy-DQN objective: one tabular trial is $\sim 200$ short episodes with a deterministic update rule, whereas one DQN trial is a stochastic gradient run whose seed variance dominates EI's signal at $\sim 16$ trials~\cite{bergstra2012}. The convergence history is plotted in Fig.~\ref{fig:v3-bo-history}.
+
+\begin{figure}[h]\centering
+\includegraphics[width=0.82\linewidth]{figures/fig_v3_bo_history.pdf}
+\caption{V3 BO on Q-learning / reactor. Grey dots are per-trial objectives; the blue line is the running best. The dashed vertical line marks the end of the 4-point LHS design. EI step 3 (trial 7) lifts the incumbent from $+212.92$ to $+285.57$.}
+\label{fig:v3-bo-history}
+\end{figure}
+
+\subsection{Particle-filter belief tracker for the reactor POMDP}
+\label{sec:v3-pf}
+
+The reactor environment is a textbook POMDP~\cite{kaelbling1998}: the agent only sees discretised noisy observations of the latent reactivity. A 200-particle bootstrap filter~\cite{doucet2001smc,thrun2005probabilistic} approximates the posterior $p(\mu_t \mid z_{1:t}, a_{1:t-1})$ exactly under the env's transition model, including the $\delta$ thermal-feedback bump above $\mu_{\mathrm{hot}}$. Each step we predict $\mu_{t+1} = \mathrm{clip}(\mu_t - \alpha a_t + d(\mu_t) + \varepsilon_t, \mu_{\min}, \mu_{\max})$ on every particle, re-weight by the Gaussian observation likelihood $p(z_{t+1}\mid\mu^{(i)}_{t+1})$, and resample (systematic) when the effective sample size drops below $N/2$. A \texttt{BeliefConditionedAgent} wraps the V2 tabular Q-learning agent so that its tabular state is the discretised posterior mean $\mathbb{E}[\mu_t \mid z_{1:t}, a_{1:t-1}]$ instead of the discretised raw observation.
+
+\paragraph{Result.}Three seeds, 300 training episodes each, identical Q-learning settings; only the state representation differs:
+\begin{center}\small
+\begin{tabular}{lcccc}
+\toprule
+Observation $\sigma$ & Baseline mean tail & Belief mean tail & Baseline meltdowns & Belief meltdowns \\
+\midrule
+0.5 (V2 default) & $265.6 \pm 14.2$ & $245.3 \pm 12.0$ & 171 & 190 \\
+1.5 (high noise) & $196.2 \pm 9.4$  & $219.4 \pm 6.6$  & 221 & 182 \\
+\bottomrule
+\end{tabular}
+\end{center}
+At the V2 default $\sigma = 0.5$, the belief tracker actually \emph{hurts} mean return by $\sim 20$ reward units. At higher noise ($\sigma = 1.5$) the same architecture wins on every seed: $+12\%$ return and $-17\%$ meltdowns. The interpretation we make explicit: at low observation noise the discretised raw observation is already a near-sufficient statistic of $\mu_t$ (the bin width is $\approx \sigma$, so the bin index nails the true bin), and re-binning the posterior mean adds an extra discretisation step plus PF estimation variance without adding signal. At high noise the posterior mean strictly dominates the noisy bin index, exactly as POMDP theory predicts.
+
+\begin{figure}[h]\centering
+\includegraphics[width=0.82\linewidth]{figures/fig_v3_belief_vs_obs_high_noise.pdf}
+\caption{Belief-conditioned vs.~observation-conditioned tabular Q-learning on the reactor at $\sigma=1.5$, mean $\pm$ std over three seeds, 25-episode rolling smoothing. The belief tracker (blue) consistently beats the observation baseline (orange) once the agents move past the early exploration phase. At $\sigma=0.5$ (figure not shown; see \texttt{data/belief/belief\_vs\_obs.json}) the gap reverses.}
+\label{fig:v3-belief-vs-obs}
+\end{figure}
+
+\subsection{Why these are the right V3 additions for this repository}
+The two V3 additions hit two different course topics that both apply to Mini-3 specifically. BO is the V3 brief's flagged tool for single-protagonist envs and pays off here because the tabular objective is cheap enough that we can afford the $\sim 16$-trial budget where EI begins to separate from random search~\cite{bergstra2012}. The particle filter is the V2 brief's flagged ``Bayes-theorem script'' applied to a real POMDP: the reactor is the first env in this series where partial observability is built in rather than tacked on, so the belief tracker has a genuine consumer. The two additions stack: a follow-up could BO over $(\alpha, \epsilon_{\mathrm{end}}, \epsilon_{\mathrm{decay}}, N_{\mathrm{particles}})$ and pick the noise level that maximises the belief-vs-obs gap. That stacking is logged in \texttt{DECISIONS.md}~\S{}6 as next-week work.
+
+\subsection{Limitations}
+The BO is single-seed; reporting mean$\pm$std over multiple seeds (as in Mini-1's V3) is the obvious next step. The belief-conditioned agent still discretises the posterior mean and throws away the variance; an actor--critic that consumes $(\mathbb{E}\mu, \sqrt{\mathrm{Var}\mu})$ as continuous features would actually exploit the PF's information instead of squeezing it back through a 21-bin bottleneck. BO over the V2 Double DQN is feasible in principle but skipped here on compute grounds.
 \section{Conclusion}
 \label{sec:conclusion}
 

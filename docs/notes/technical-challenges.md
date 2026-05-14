@@ -79,3 +79,57 @@ Initial drafts of the report used `\usepackage{algorithm}` and
 `algpseudocode`; both were missing on the build machine. Since our
 report presents algorithms prose-first (equations plus plain
 paragraphs), we dropped both imports without loss of content.
+
+---
+
+## V3 additions: Bayesian HPO and the particle filter
+
+### N+1. Particle-filter likelihood collapse
+
+**Problem.** With the cold-start prior $\mathcal{N}(1.0, 0.2)$ and a
+later observation far from any particle (e.g., the thermal-feedback
+trajectory pushes $\mu$ above the support of the current particle
+cloud), all particle weights underflow to ~0 and posterior estimates
+become NaN.
+
+**Fix.** `belief/particle_filter.py` does two things: (a) numerically
+stabilise the log-likelihood by subtracting its max before exponentiating,
+and (b) detect terminal collapse ($\sum w < 10^{-12}$) and re-sample the
+entire particle cloud from $\mathcal{N}(z, \sigma)$ clipped to
+$[\mu_{\min}, \mu_{\max}]$. Tested in `tests/test_v3.py::test_pf_handles_likelihood_collapse`.
+
+### N+2. Belief filter helps at high noise, hurts at low noise
+
+**Problem.** At the V2 default $\sigma = 0.5$, the belief-conditioned
+agent under-performs the observation-conditioned baseline by ~20 reward
+units (mean over 3 seeds, 300 episodes). Initial expectation was that
+explicit Bayes filtering should monotonically help.
+
+**Cause.** At low noise the discretised raw observation is already a
+near-sufficient statistic of $\mu_t$ (one bin width $\approx \sigma$,
+so the bin index nails the true bin). Re-binning the posterior mean
+introduces an extra discretisation step plus PF estimation variance
+without adding signal.
+
+**Fix.** Honest negative result documented; the report Section V3
+shows that at $\sigma = 1.5$ the PF-conditioned agent wins on every
+seed (+12 % return, $-17$ % meltdowns). The two-tier finding is the
+key V3 take-away.
+
+### N+3. Tabular state must use the SAME bin edges as the env
+
+**Problem.** Initial draft of `BeliefConditionedAgent` used its own
+linspace edges, producing a mismatch with `ReactorEnv.discretize`.
+The Q-table effectively saw a permuted state space.
+
+**Fix.** Both `_disc_mu` (in the belief agent) and `env.discretize`
+now share `spec.bin_edges()`. Verified by inspecting the BO log: a
+config that should converge fast does converge fast.
+
+### N+4. GP Cholesky and EI degeneracies (ported from Mini-1/Mini-2)
+
+Same two issues seen in Mini-1 and Mini-2: (a) GP Cholesky failure
+at small $n$, fixed by an incremental-jitter retry loop in
+`hpo/gp.py`, and (b) EI returning NaN at $\sigma \to 0$, fixed by a
+`sigma < 1e-9` zero-out in `hpo/optimizer.py`. See Mini-1
+`docs/technical-challenges.md` for the original write-up.
