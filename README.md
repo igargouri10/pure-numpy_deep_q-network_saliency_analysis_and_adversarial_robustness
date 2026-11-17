@@ -161,3 +161,9 @@ all in `docs/report/references.bib`.
 * No human collaborators on any part of this repository.
 * No pre-existing RL frameworks or BO libraries were used; all code
   is from scratch in NumPy / Matplotlib.
+
+## Local recording workflow (October 2026)
+
+A recording workflow has been prepared in the parent workspace's `DEMO_GUIDE.md`.
+These are bounded demonstrations, not a claim that every experimental workflow has been reproduced.
+Keep AI-assisted implementation attribution and the documented limitations in public descriptions.
